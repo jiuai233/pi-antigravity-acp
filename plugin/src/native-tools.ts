@@ -56,7 +56,7 @@ function rawOutputText(value: any): string | undefined {
   return displayText(value);
 }
 
-/** Prompt-only reducer for the one native tool enabled by our current agent profile. */
+/** Prompt-only reducer for read-only native tool activity. */
 export class NativeToolRecords {
   private records = new Map<string, NativeToolActivity>();
 
@@ -64,16 +64,17 @@ export class NativeToolRecords {
     if (!updates.has(update?.sessionUpdate) || typeof update.toolCallId !== "string" || !update.toolCallId) return undefined;
     const id = `${sessionId}:${update.toolCallId}`;
     const previous = this.records.get(id);
-    // AGY's verified name extension, not title/kind guessing or MCP alias stripping.
-    if (!previous && (update.sessionUpdate !== "tool_call" || update.name !== "read_file")) return undefined;
+    // AGY's name extension, not title/kind guessing or MCP alias stripping.
+    if (!previous && (update.sessionUpdate !== "tool_call" || !["read_file", "view_file"].includes(update.name))) return undefined;
     const next: NativeToolActivity = previous ? { ...previous } : {
-      version: 1, id, provider: "antigravity-acp", ...anchor(), toolName: "read_file",
-      title: "read_file", status: "pending", startedAt: now, updatedAt: now,
+      version: 1, id, provider: "antigravity-acp", ...anchor(), toolName: update.name,
+      title: update.name, status: "pending", startedAt: now, updatedAt: now,
     };
     if (typeof update.title === "string") next.title = update.title;
     if (statuses.has(update.status)) next.status = update.status;
-    // Only known read_file arguments: do not persist arbitrary rawInput data.
-    const path = typeof update.rawInput?.Path === "string" ? update.rawInput.Path
+    // Only known read arguments: do not persist arbitrary rawInput data.
+    const file = update.rawInput?.[next.toolName === "read_file" ? "Path" : "AbsolutePath"];
+    const path = typeof file === "string" ? file
       : update.locations?.find((location: any) => typeof location?.path === "string")?.path;
     const lineArgs: Record<string, number> = {};
     for (const key of ["StartLine", "EndLine", "ByteOffset"] as const) {

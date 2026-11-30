@@ -89,8 +89,8 @@ function parameterHint(schema: JsonSchema = {}): string {
     ? `{${schema.required.join(",")}}` : "";
 }
 
-/** Restore AGY native <identity> and strip host harness preamble, duplicate bare <tools>, <docs>, and PI_* rules. */
-export function buildNativeSystemPrompt(systemPrompt: string): string {
+/** Preserve Pi's effective rules without duplicating either agent's built-in harness. */
+export function stripPiHarnessPrompt(systemPrompt: string): string {
   let text = systemPrompt.replace(/\r\n/g, "\n");
   text = text.replace(/^You are a coding assistant running inside pi,\s*a coding agent harness\.[^\n]*\n*/i, "");
   text = text.replace(/(?:^|\n+)<tools>\n[\s\S]*?\n<\/tools>(?=\n|$)/, "");
@@ -101,7 +101,11 @@ export function buildNativeSystemPrompt(systemPrompt: string): string {
       .filter(line => !/^-\s*You can inspect PI_\* environment variables\b/i.test(line.trim()));
     return kept.some(line => line.trim().length > 0) ? `<rules>\n${kept.join("\n")}\n</rules>` : "";
   });
-  text = text.replace(/^\n+/, "").trimEnd();
+  return text.replace(/^\n+/, "").trimEnd();
+}
+
+export function buildNativeSystemPrompt(systemPrompt: string): string {
+  const text = stripPiHarnessPrompt(systemPrompt);
   if (/<identity>[\s\S]*?<\/identity>/.test(text)) return text;
   return text ? `${AGY_NATIVE_IDENTITY}\n\n${text}` : AGY_NATIVE_IDENTITY;
 }

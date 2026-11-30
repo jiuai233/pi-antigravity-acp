@@ -10,9 +10,11 @@ import {
 } from "@earendil-works/pi-ai";
 import { buildSessionContext } from "@earendil-works/pi-coding-agent";
 import { AcpProcess } from "./acp.ts";
-import { AgyPiBridge, BRIDGE_SERVER_NAME,
+import { AgyPiBridge, BRIDGE_SERVER_NAME, WRAPPER_TOOL_NAME,
   type BridgeCall, type BridgeToolDef, canonicalToolDefinitions, resolveBridgeResultsFromContext} from "./bridge/bridge.ts";
 import { acpContent, visibleContent } from "./content.ts";
+import { DefaultAgent, DEFAULT_AGENT_SERVER, readAgentMode, type AgentMode } from "./default-agent.ts";
+import { isNativeConversationId } from "./default-agent-gate.mjs";
 import { acceptedMessages, buildNativeHistory, writeNativeHistory } from "./history.ts";
 import { MessageWriter } from "./message-writer.ts";
 import { pricingForModel } from "./models.ts";
@@ -48,6 +50,8 @@ export interface Binding {
 }
 export interface RuntimeOptions {
   cwd: string; stateDirectory: string; sessionKey: string; binary?: string;
+  agentMode?: AgentMode;
+  summary?: boolean;
   onBinding?: (binding: Binding) => void;
   onNativeTool?: (activity: NativeToolActivity) => void;
   onLocalPrefix?: (input: {
@@ -75,6 +79,8 @@ type Owner = {
 };
 type Flight = { sessionId: string; promise: Promise<any>; settled: boolean; startStep?: number };
 const isModelOutput = (update: any): boolean => ["agent_message_chunk", "agent_thought_chunk"].includes(update.sessionUpdate);
+const supportsSystemPromptAppend = (meta: unknown): boolean =>
+  (meta as { antigravity?: { systemPrompt?: { append?: unknown } } } | undefined)?.antigravity?.systemPrompt?.append === true;
 
 export class AcpRuntime {
   readonly settings: RuntimeOptions;
@@ -114,18 +120,23 @@ export class AcpRuntime {
   private nativeUpdateSource?: symbol;
   private permissionCalls = new Map<string, { name?: string; kind?: string; rawInput?: unknown }>();
   private readonly nativeProfile: NativeProfile;
+  private readonly defaultAgent?: DefaultAgent;
+  private readonly nativeCwd: string;
 
   constructor(settings: RuntimeOptions) {
     this.settings = settings;
-    this.geminiDir = path.join(settings.stateDirectory, "gemini");
     this.nativeProfile = (settings.readProfile ?? readNativeProfile)();
-    // MCP config is runtime-local; a stable logical server name preserves
-    // aliases across forks while each bridge keeps its own URL and secret.
-    this.bridge = new AgyPiBridge(BRIDGE_SERVER_NAME);
+    if (this.nativeProfile.id === "default" && (settings.agentMode ?? readAgentMode()) === "default") {
+      this.defaultAgent = new DefaultAgent(settings.stateDirectory, settings.summary === true);
+    }
+    this.geminiDir = this.defaultAgent?.geminiDir ?? path.join(settings.stateDirectory, "gemini");
+    this.nativeCwd = this.defaultAgent?.cwd ?? settings.cwd;
+    // Stable within a route; changing routes deliberately forces a Pi-history import.
+    this.bridge = new AgyPiBridge(this.defaultAgent ? DEFAULT_AGENT_SERVER : BRIDGE_SERVER_NAME);
     this.bridge.requireToken(this.token);
     this.bridge.setToolPrefix("");
-    this.bridge.setReadable(this.nativeProfile.nativeTools.includes("read_file"));
-    this.bridge.setArchiveDirectory(path.join(settings.stateDirectory, "output"));
+    this.bridge.setReadable(this.nativeProfile.nativeTools.includes("read_file") && !(this.defaultAgent && settings.summary));
+    this.bridge.setArchiveDirectory(this.defaultAgent?.archiveDirectory ?? path.join(settings.stateDirectory, "output"));
     this.bridge.setToolSource(() => this.tools);
     this.bridge.setOnCall(call => {
       this.queuedCalls.push(call);
@@ -155,21 +166,24 @@ export class AcpRuntime {
         ? buildSessionContext([...entries], anchor).messages as Message[] : undefined;
       this.acceptedHistory = messages && structuredClone(messages);
       this.agentPrompt = messages && getCurrentSystemPrompt(messages);
-      this.agentTools = messages && filterProfileTools(
-        canonicalToolDefinitions(getCurrentTools(messages)),
-        this.nativeProfile,
-      ).map(tool => ({
-        name: tool.name, description: tool.description, parameters: tool.parameters,
-      }));
+      this.agentTools = messages && this.projectTools(messages);
     }
     this.needsProjectionCheck = true;
     const checkHome = this.binding?.nativeHome ?? this.geminiDir;
-    const legacyBridgeMismatch = this.binding !== undefined && (
-      (this.binding.bridgeServer !== undefined && this.binding.bridgeServer !== this.bridge.serverName)
+    const incompatibleBinding = this.binding !== undefined && (
+      (this.binding.bridgeServer ?? BRIDGE_SERVER_NAME) !== this.bridge.serverName
       || (this.binding.bridgeServer === undefined && existsSync(path.join(checkHome, "config", "agents", "pi-acp-pi-acp", "agent.md")))
+      || (this.defaultAgent !== undefined && !isNativeConversationId(this.binding.conversationId))
     );
-    // Missing legacy entry data or legacy bridge identity selects a current-history import, never a refusal or blind load.
-    this.needsImport = !this.acceptedHistory || this.binding?.historyNeedsImport === true || legacyBridgeMismatch;
+    this.needsImport = !this.acceptedHistory || this.binding?.historyNeedsImport === true || incompatibleBinding;
+  }
+
+  private projectTools(messages: Message[]): BridgeToolDef[] {
+    if (this.defaultAgent && this.settings.summary) return [];
+    const tools = getCurrentTools(messages);
+    return filterProfileTools(canonicalToolDefinitions(this.defaultAgent
+      ? tools.filter(tool => tool.name !== WRAPPER_TOOL_NAME) : tools), this.nativeProfile)
+      .map(({ name, description, parameters }) => ({ name, description, parameters }));
   }
 
   invalidateProjection(): void { this.needsProjectionCheck = true; this.needsImport = true; }
@@ -180,7 +194,8 @@ export class AcpRuntime {
     let binary: string | undefined, binaryError: string | undefined;
     try { binary = resolveBinary(this.settings.binary); }
     catch (error) { binaryError = error instanceof Error ? error.message : String(error); }
-    return { binary, binaryError, binding: this.snapshot(), acceptedBinding: this.acceptedBinding && { ...this.acceptedBinding },
+    return { binary, binaryError, agentMode: this.defaultAgent ? "default" : "custom",
+      binding: this.snapshot(), acceptedBinding: this.acceptedBinding && { ...this.acceptedBinding },
       live: this.hasLiveNativeControl(), promptActive: Boolean(this.flight && !this.flight.settled),
       ownerActive: Boolean(this.owner && !this.owner.finished), pendingTools: this.bridge.pendingCount,
       requested: this.requestedSettings, reported: this.configOptions.filter(option => ["model", "thought_level"].includes(option.id))
@@ -251,17 +266,12 @@ export class AcpRuntime {
     owner.requestedModel = effective.model;
     owner.writer.output.model = effective.model;
     const systemPrompt = getCurrentSystemPrompt(owner.messages);
-    const tools = filterProfileTools(
-      canonicalToolDefinitions(getCurrentTools(owner.messages)),
-      this.nativeProfile,
-    ).map(tool => ({
-      name: tool.name, description: tool.description, parameters: tool.parameters,
-    }));
+    const tools = this.projectTools(owner.messages);
     const agentChanged = this.agentPrompt !== undefined
       && (this.agentPrompt !== systemPrompt || !isDeepStrictEqual(this.agentTools, tools));
     owner.agentChanged = agentChanged;
     this.tools = tools;
-    this.bridge.refreshTools();
+    const catalogChanged = this.bridge.refreshTools();
     const monitor = readAgyNetworkMonitor();
     if (monitor.warning) owner.writer.diagnostic({ type: "agy_acp_monitor_unavailable", timestamp: Date.now(),
       error: { message: monitor.warning } });
@@ -285,7 +295,11 @@ export class AcpRuntime {
     if (this.flight && !this.flight.settled && this.flight.sessionId === binding?.conversationId
       && this.nativeSessionId === binding?.conversationId && this.bridge.pendingCount
       && !historyChanged && !requiresUserMedia && !transportChanged && !this.needsImport) {
-      if (agentChanged) await syncNativeToolSchemas(this.geminiDir, this.tools, this.bridge.serverName, this.nativeProfile);
+      if (this.defaultAgent) {
+        if (catalogChanged) await this.defaultAgent.bind(binding.conversationId, tools);
+      } else if (agentChanged) {
+        await syncNativeToolSchemas(this.geminiDir, tools, this.bridge.serverName, this.nativeProfile);
+      }
       try { await this.configure([], binding.conversationId, effective.model, effective.thoughtLevel); }
       catch (error) {
         owner.options.signal?.throwIfAborted();
@@ -338,7 +352,7 @@ export class AcpRuntime {
       if (!this.skipPrefixImport && prefix.some(message => message.role !== "system")) {
         const nativeAgentMetadata = await this.compileAgentMetadata(systemPrompt, env);
         const history = buildNativeHistory(prefix, owner.model, {
-          cwd: this.settings.cwd, serverName: this.bridge.serverName, nativeAgentMetadata,
+          cwd: this.nativeCwd, serverName: this.bridge.serverName, nativeAgentMetadata,
         });
         nativeId = (await writeNativeHistory(history, {
           conversationsDirectory: path.join(this.geminiDir, "antigravity-cli", "conversations"),
@@ -352,10 +366,11 @@ export class AcpRuntime {
     if (!this.acp) throw new Error("ACP process was not initialized.");
     if (!nativeId || this.nativeSessionId !== nativeId) {
       const loaded = nativeId
-        ? await this.acp.loadSession({ sessionId: nativeId, cwd: this.settings.cwd, mcpServers: [] })
-        : await this.acp.newSession({ cwd: this.settings.cwd, mcpServers: [] });
+        ? await this.acp.loadSession({ sessionId: nativeId, cwd: this.nativeCwd, mcpServers: [] })
+        : await this.newSession();
       nativeId ??= "sessionId" in loaded ? String(loaded.sessionId) : undefined;
       if (!nativeId) throw new Error("ACP session/new returned no session ID.");
+      this.defaultAgent?.assertSessionId(nativeId);
       this.nativeSessionId = nativeId;
       await this.configure(loaded.configOptions ?? [], nativeId, effective.model, effective.thoughtLevel);
       this.native = new NativeControl(await this.acp.getNativeHttpPort());
@@ -372,6 +387,7 @@ export class AcpRuntime {
     this.needsProjectionCheck = false;
     this.needsImport = false;
     const prompt = hasNewUser ? tail.flatMap(message => promptContent(message)) : [{ type: "text" as const, text: HOST_CONTINUATION }];
+    await this.defaultAgent?.bind(nativeId, tools);
     await this.respond(owner);
     this.assertOwner(owner);
     const currentId = nativeId!;
@@ -414,12 +430,19 @@ export class AcpRuntime {
     }
   }
 
+  private newSession() {
+    return this.acp!.newSession({ cwd: this.nativeCwd, mcpServers: [], ...(this.defaultAgent && {
+      _meta: { antigravity: { systemPrompt: { append: this.lastAgentBody! } } },
+    }) });
+  }
+
   private async withNativeSeed<T>(
     systemPrompt: string, env: NodeJS.ProcessEnv, inspect: (control: NativeControl, sessionId: string) => Promise<T>,
   ): Promise<T> {
     await this.open(systemPrompt, env);
     const acp = this.acp!;
-    const seed = await acp.newSession({ cwd: this.settings.cwd, mcpServers: [] });
+    const seed = await this.newSession();
+    this.defaultAgent?.assertSessionId(seed.sessionId);
     this.nativeSessionId = seed.sessionId;
     try {
       return await inspect(new NativeControl(await acp.getNativeHttpPort()), seed.sessionId);
@@ -438,7 +461,7 @@ export class AcpRuntime {
     return this.withNativeSeed(systemPrompt, env, async (control, sessionId) => {
       const metadata = (await control.trajectory(sessionId)).trajectory?.metadata;
       if (!metadata?.staticConfig || !metadata?.agentScript) {
-        throw new Error("AGY session/new did not return its compiled custom-agent metadata; refusing a default-agent history import.");
+        throw new Error("AGY session/new did not return compiled agent metadata for the history import.");
       }
       return { staticConfig: metadata.staticConfig, agentScript: metadata.agentScript };
     });
@@ -460,17 +483,18 @@ export class AcpRuntime {
 
   private async open(systemPrompt: string, env: NodeJS.ProcessEnv): Promise<void> {
     if (this.acp) return;
-    await mkdir(this.geminiDir, { recursive: true });
+    if (this.defaultAgent) await this.defaultAgent.prepare();
+    else await mkdir(this.geminiDir, { recursive: true });
     await this.bridge.start();
     // Supplying the same server via session/new/load would overwrite its timeout
     // with AGY's 180s default. Discover it only from the private Gemini config.
     await prepareNativeMcpConfig(this.geminiDir, this.bridge.serverName,
       this.tools.length ? { url: this.bridge.url!, token: this.token } : undefined);
-    const agent = await (this.settings.prepareAgent ?? prepareNativeAgent)(
+    const agent = this.defaultAgent ? undefined : await (this.settings.prepareAgent ?? prepareNativeAgent)(
       this.geminiDir, systemPrompt, this.tools, this.bridge.serverName, this.nativeProfile,
     );
-    this.lastAgentName = agent;
-    this.lastAgentBody = agent
+    this.lastAgentName = this.defaultAgent ? "default" : agent;
+    this.lastAgentBody = this.defaultAgent ? this.defaultAgent.instructions(systemPrompt, this.tools) : agent
       ? await readFile(path.join(this.geminiDir, "config", "agents", agent, "agent.md"), "utf8").catch(() => undefined)
       : undefined;
     this.agentPrompt = systemPrompt;
@@ -480,22 +504,27 @@ export class AcpRuntime {
     const source = Symbol("acp-update-source");
     this.nativeUpdateSource = source;
     this.acp = await (this.settings.createProcess ?? AcpProcess.start)({
-      executable: this.settings.binary ?? resolveBinary(), cwd: this.settings.cwd, geminiDir: this.geminiDir, env,
-      agent, processPerSession: true, logDirectory: path.join(this.geminiDir, "antigravity-cli", "log"), readNativeHttpPort,
+      executable: this.settings.binary ?? resolveBinary(), cwd: this.nativeCwd, geminiDir: this.geminiDir, env,
+      ...(this.defaultAgent ? { defaultAgentSettings: this.defaultAgent.settingsFile, spawnProcess: this.defaultAgent.spawn }
+        : { agent, processPerSession: true }),
+      logDirectory: path.join(this.geminiDir, "antigravity-cli", "log"), readNativeHttpPort,
       requestPermission: params => {
         // ToolCallUpdate is partial: reuse the announced call when name/kind/rawInput are omitted.
         // Native execution is restricted to the active profile; MCP calls still route to Pi before execution.
         const call = { ...this.permissionCalls.get(params.toolCall.toolCallId), ...Object.fromEntries(
           Object.entries(params.toolCall).filter(([, value]) => value != null)) };
-        const read = this.nativeProfile.nativeTools.includes("read_file")
-          && (call.name != null ? call.name === "read_file" : call.kind === "read");
-        const callMcp = call.name === "call_mcp_tool"
-          && this.allowsCallMcpTool(call.rawInput);
         const active = source === this.nativeUpdateSource && params.sessionId === this.nativeSessionId
           && this.flight?.sessionId === params.sessionId && !this.flight.settled
           && !this.changing && !this.closing;
-        const option = active && (read || callMcp || this.bridge.ownsNativeTool(call.name))
-          ? params.options.find(option => option.kind.startsWith("allow")) : undefined;
+        const permitted = active && (
+          (this.defaultAgent ? this.defaultAgent.allowsRead(call.name, call.rawInput, params.sessionId)
+            : this.nativeProfile.nativeTools.includes("read_file") && (call.name != null ? call.name === "read_file" : call.kind === "read"))
+          || ((call.name === "call_mcp_tool" || (this.defaultAgent && call.name === "mcp_tool"))
+            && this.allowsCallMcpTool(call.rawInput))
+          || this.bridge.ownsNativeTool(call.name)
+        );
+        const option = permitted ? params.options.find(option => this.defaultAgent
+          ? option.kind === "allow_once" : option.kind.startsWith("allow")) : undefined;
         if (!option) this.owner?.writer.diagnostic({ type: "agy_acp_permission_cancelled", timestamp: Date.now(),
           details: { sessionId: params.sessionId, toolCallId: params.toolCall.toolCallId, name: call.name ?? null } });
         return option ? { outcome: { outcome: "selected", optionId: option.optionId } }
@@ -535,7 +564,11 @@ export class AcpRuntime {
       throw new Error("AGY runtime is closed.");
     }
     trackAgyChild(this.acp);
-    await this.acp.initialize();
+    const initialized = await this.acp.initialize();
+    if (this.defaultAgent && !supportsSystemPromptAppend(initialized.agentCapabilities?._meta)) {
+      await this.closeProcess();
+      throw new Error("AGY default-agent mode requires ACP systemPrompt.append support.");
+    }
   }
 
   private async configure(options: any[], sessionId: string, modelId: string, reasoning: string | undefined): Promise<void> {

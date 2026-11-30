@@ -3,11 +3,14 @@ import {createDecipheriv} from 'node:crypto';
 import {mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {request} from 'node:http';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 import test from 'node:test';
 import {fromBinary, toJson} from '@bufbuild/protobuf';
+import {bridgeToolName} from '../src/bridge/names.ts';
+import {DEFAULT_AGENT_SERVER} from '../src/default-agent.ts';
 import {nativeTrajectorySchema} from '../src/history.ts';
 import {NATIVE_FAILURE_SUMMARY} from '../src/message-writer.ts';
+import {EVIDENCE_ONLY_V1_PROFILE} from '../src/profile.ts';
 import {AcpRuntime, API, HOST_CONTINUATION, PROVIDER, RESET_ENTRY } from '../src/runtime.ts';
 
 // No AGY process is spawned or executable read; persistence uses native format data.
@@ -26,7 +29,7 @@ const turn = () => new Promise(resolve => setImmediate(resolve));
 const configOptions = [{id: 'model', currentValue: 'fixture-a', options: [{value: 'fixture-a'}, {value: 'fixture-b'}]},
   {id: 'thought_level', currentValue: 'low', options: [{value: 'low'}, {value: 'high'}]}];
 
-async function fixture(t) {
+async function fixture(t, runtimeOptions = {}) {
   const directory = await mkdtemp(join(process.env.PI_AGY_RUNTIME_TEST_TMP ?? tmpdir(), 'pi-acp-runtime-'));
   const previousMonitor = process.env.PI_AGY_NETWORK_MONITOR_CONFIG;
   // Never consume the operator's transport configuration in an offline test.
@@ -55,7 +58,8 @@ async function fixture(t) {
     }}})};
   });
   const f = {directory, log, processes, prompts, nativeTools: [], nativeSteps: [], compiledName: 'offline-agent', holdCancel: false,
-    cancelled: Promise.withResolvers(), prepared: [], bindings: [],
+    cancelled: Promise.withResolvers(), prepared: [], bindings: [], newRequests: [],
+    initializeResponse: {agentCapabilities: {_meta: {antigravity: {systemPrompt: {append: true}}}}},
     closeEntered: Promise.withResolvers(), closeRelease: Promise.withResolvers(), holdClose: false,
     waitPrompt(count) {
       if (prompts.length >= count) return Promise.resolve(prompts[count - 1]);
@@ -86,6 +90,7 @@ async function fixture(t) {
     },
   };
   const runtime = new AcpRuntime({cwd: resolve('.'), stateDirectory: directory, sessionKey: 'offline', binary,
+    agentMode: 'custom', ...runtimeOptions,
     onBinding: binding => f.bindings.push(binding),
     onNativeTool: activity => f.nativeTools.push(activity),
     prepareAgent: async (_home, prompt, tools, serverName) => {
@@ -93,17 +98,19 @@ async function fixture(t) {
     },
     createProcess: async options => {
       const config = JSON.parse(await readFile(join(options.geminiDir, 'config', 'mcp_config.json'), 'utf8'));
-      const entry = config.mcpServers['acp-tools'];
-      assert.equal(entry.timeoutSeconds, -1, 'Host runner owns long-tool completion and cancellation');
-      descriptor = {...entry, url: entry.serverUrl};
+      const entry = config.mcpServers[runtime.bridge.serverName];
+      if (entry) {
+        assert.equal(entry.timeoutSeconds, -1, 'Host runner owns long-tool completion and cancellation');
+        descriptor = {...entry, url: entry.serverUrl};
+      }
       const index = processes.length;
       log.push(['create', index]);
       const controller = new AbortController();
       const fake = {options, signal: controller.signal,
-        initialize: async () => { log.push(['initialize', index]); },
+        initialize: async () => { log.push(['initialize', index]); return f.initializeResponse; },
         getNativeHttpPort: async () => nativePort,
         newSession: async params => {
-          sessionRequest = params; log.push(['new', index]);
+          sessionRequest = params; f.newRequests.push(params); log.push(['new', index]);
           fake.configOptions = structuredClone(configOptions);
           return {sessionId: `session-${index}`, configOptions: fake.configOptions};
         },
@@ -266,7 +273,7 @@ test('stopNative retains pending MCP until cancellation actually settles', {time
 
 async function readImported(f, id) {
   const resource = JSON.parse(await readFile(new URL('../resources/history-schema.json', import.meta.url), 'utf8'));
-  const encrypted = await readFile(join(f.directory, 'gemini', 'antigravity-cli', 'conversations', `${id}.pb`));
+  const encrypted = await readFile(join(f.runtime.geminiDir, 'antigravity-cli', 'conversations', `${id}.pb`));
   const key = Buffer.from(resource.encryptionKeyBase64, 'base64');
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, encrypted.subarray(0, 12));
@@ -1117,4 +1124,120 @@ test('legacy pi-acp checkpoint upgrades via cold_import to acp-tools without los
   assert.equal(f.log.some(([kind])=>kind==='fork'),false,'must cold-import instead of forking stale pi-acp agent');
   assert.ok(second.output.diagnostics.some(d=>d.details?.action==='cold_import'));
   assert.equal(second.binding.bridgeServer,'acp-tools');
+});
+
+const defaultAgentTest = {skip: process.platform !== 'linux', timeout: 10000};
+
+test('default ACP opens the stock agent with strict permissions and keeps the complete live Pi MCP catalog', defaultAgentTest, async t => {
+  const f = await fixture(t, {agentMode: 'default'});
+  const rich = {...tool, name: `tool-with-namespace:${'detail'.repeat(12)}`, description: 'Complete nested contract',
+    parameters: {type: 'object', properties: {fields: {type: 'array', items: {type: 'object', properties: {n: {type: 'integer'}}}}}}};
+  const wrapper = {...tool, name: 'antigravity'};
+  const messages = [{...system(), toolsAdded: [tool, rich, wrapper]}, user([{type: 'image', data: 'AA==', mimeType: 'image/png'}])];
+  const stream = f.runtime.stream(model(), {messages});
+  const flight = await f.waitPrompt(1);
+  const {options} = f.processes[0];
+  assert.equal(f.runtime.diagnostics().agentMode, 'default');
+  assert.equal(options.agent, undefined);
+  assert.equal(options.processPerSession, undefined);
+  assert.equal(typeof options.spawnProcess, 'function');
+  assert.notEqual(options.cwd, f.runtime.settings.cwd);
+  assert.equal(f.prepared.length, 0, 'must not generate or select any custom agent');
+  const newRequest = f.newRequests[0];
+  assert.equal(newRequest.cwd, options.cwd);
+  assert.deepEqual(newRequest.mcpServers, []);
+  const prompt = newRequest._meta.antigravity.systemPrompt.append;
+  const richAlias = bridgeToolName(DEFAULT_AGENT_SERVER, rich.name, '');
+  assert.match(prompt, /Fixture instructions/);
+  assert.ok(prompt.includes(richAlias) && prompt.includes('Complete nested contract'));
+  assert.ok(!prompt.includes('"name":"antigravity"'));
+  assert.deepEqual(flight.content, [{type: 'image', data: 'AA==', mimeType: 'image/png'}]);
+  const mcp = (await f.rpc('tools/list').result).body.result.tools;
+  assert.deepEqual(mcp.map(entry => entry.name).sort(), ['probe', richAlias].sort());
+  assert.deepEqual(mcp.find(entry => entry.name === richAlias).inputSchema, rich.parameters);
+  assert.equal((await f.rpc('initialize').result).body.result.serverInfo.name, DEFAULT_AGENT_SERVER);
+
+  const permission = (name, rawInput, {sessionId = flight.sessionId, kind = 'allow_once'} = {}) => options.requestPermission({
+    sessionId, toolCall: {toolCallId: `permission-${name}`, name, rawInput, kind: 'read'}, options: [{optionId: 'yes', kind}],
+  }).outcome.outcome;
+  const image = join(options.geminiDir, 'antigravity-cli', 'brain', flight.sessionId, '.system_generated', 'steps', '1', 'media_example.png');
+  await mkdir(dirname(image), {recursive: true});
+  await writeFile(image, Buffer.from('89504e470d0a1a0a', 'hex'));
+  assert.equal(permission('view_file', {AbsolutePath: image}), 'selected');
+  assert.equal(permission('read_file', {Path: image}), 'selected');
+  assert.equal(permission('read_file', {Path: image}, {kind: 'allow_always'}), 'cancelled');
+  assert.equal(permission('read_file', {Path: image}, {sessionId: 'foreign'}), 'cancelled');
+  assert.equal(permission('read_file', {Path: options.defaultAgentSettings}), 'cancelled');
+  assert.equal(permission(undefined, {Path: image}), 'cancelled');
+  assert.equal(permission('run_command', {Path: image}), 'cancelled');
+  const callMcp = (ServerName, ToolName) => permission('call_mcp_tool', {ServerName, ToolName});
+  assert.equal(callMcp(DEFAULT_AGENT_SERVER, 'probe'), 'selected');
+  assert.equal(permission('mcp_tool', {serverName: DEFAULT_AGENT_SERVER, toolName: 'probe'}), 'selected');
+  assert.equal(callMcp(DEFAULT_AGENT_SERVER, wrapper.name), 'cancelled');
+  assert.equal(callMcp('foreign', 'probe'), 'cancelled');
+
+  f.update({sessionUpdate: 'tool_call', toolCallId: 'image-once', name: 'view_file', rawInput: {AbsolutePath: image}});
+  const pending = f.rpc('tools/call', {name: 'probe', arguments: {x: 7}});
+  const first = await stream.result();
+  assert.equal(first.stopReason, 'toolUse');
+  assert.equal(f.nativeTools[0].toolName, 'view_file');
+  assert.equal(pending.settled, false);
+  const call = first.content.find(part => part.type === 'toolCall');
+  const late = {...tool, name: 'live_tool'};
+  const updated = {...system(), toolsAdded: [late], toolsRemoved: [{name: rich.name}], timestamp: 2};
+  const continuation = f.runtime.stream(model(), {messages: [...messages, first, updated, toolResult(call)]});
+  assert.deepEqual((await pending.result).body.result.content, [{type: 'text', text: 'REAL_PI_RESULT'}]);
+  assert.equal(callMcp(DEFAULT_AGENT_SERVER, 'live_tool'), 'selected');
+  assert.equal(callMcp(DEFAULT_AGENT_SERVER, richAlias), 'cancelled');
+  const binding = JSON.parse(await readFile(join(dirname(options.defaultAgentSettings), 'active.json'), 'utf8'));
+  assert.equal(binding.sessionId, flight.sessionId);
+  assert.deepEqual(binding.aliases.sort(), ['live_tool', 'probe']);
+  flight.done.resolve({stopReason: 'end_turn'});
+  assert.equal((await continuation.result()).stopReason, 'stop');
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.prompts.length, 1);
+});
+
+for (const [mode, previous, selected] of [['default', 'acp-tools', DEFAULT_AGENT_SERVER], ['custom', DEFAULT_AGENT_SERVER, 'acp-tools']]) {
+  test(`switching to ${mode} cold-imports Pi history rather than loading the previous agent`, defaultAgentTest, async t => {
+    const f = await fixture(t, {agentMode: mode});
+    const first = await completedTurn(f);
+    await f.runtime.closeProcess();
+    restoreBinding(f, {...first.binding, bridgeServer: previous});
+    const second = await completedTurn(f, [...first.messages, user('Continue after switching modes')]);
+    assert.equal(second.binding.bridgeServer, selected);
+    assert.notEqual(second.flight.sessionId, first.flight.sessionId);
+    assert.ok(second.output.diagnostics.some(d => d.details?.action === 'cold_import'));
+    assert.ok(!f.log.some(([kind]) => kind === 'fork'));
+    const imported = await readImported(f, second.flight.sessionId);
+    assert.ok(JSON.stringify(imported).includes('Do the fixture task'));
+    assert.equal(Boolean(f.newRequests.at(-1)._meta), mode === 'default');
+  });
+}
+
+test('default-agent compaction starts a separate tool-free ACP session', defaultAgentTest, async t => {
+  const f = await fixture(t, {agentMode: 'default', summary: true});
+  const stream = f.runtime.stream(model(), {messages: initial()});
+  const flight = await f.waitPrompt(1);
+  const {options} = f.processes[0];
+  const config = JSON.parse(await readFile(join(options.geminiDir, 'config', 'mcp_config.json'), 'utf8'));
+  assert.deepEqual(config.mcpServers, {});
+  assert.match(f.newRequests[0]._meta.antigravity.systemPrompt.append, /Use no tools/);
+  assert.match(await readFile(options.defaultAgentSettings, 'utf8'), /read_file\(\*\)/);
+  flight.done.resolve({stopReason: 'end_turn'});
+  assert.equal((await stream.result()).stopReason, 'stop');
+});
+
+test('default mode fails closed if ACP cannot carry the Pi prompt; closed profiles stay custom', defaultAgentTest, async t => {
+  const f = await fixture(t, {agentMode: 'default'});
+  f.initializeResponse = {agentCapabilities: {}};
+  const output = await f.runtime.stream(model(), {messages: initial()}).result();
+  assert.equal(output.stopReason, 'error');
+  assert.match(output.errorMessage, /systemPrompt\.append/);
+  assert.equal(f.newRequests.length, 0);
+  assert.equal(f.prepared.length, 0);
+  assert.deepEqual(f.log.map(([kind]) => kind), ['create', 'initialize', 'close']);
+  const closed = new AcpRuntime({...f.runtime.settings, readProfile: () => EVIDENCE_ONLY_V1_PROFILE});
+  assert.equal(closed.diagnostics().agentMode, 'custom');
+  await closed.close();
 });

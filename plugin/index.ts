@@ -47,7 +47,7 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
     binary: resolveBinary,
   });
   const create = (id: string, persist: boolean) => new AcpRuntime({
-    cwd: context?.cwd ?? process.cwd(), sessionKey: id,
+    cwd: context?.cwd ?? process.cwd(), sessionKey: id, summary: !persist,
     stateDirectory: path.join(stateRoot(), encodeURIComponent(id)),
     onBinding: persist ? binding => pendingBindings.set(id, binding) : undefined,
     onLocalPrefix: persist ? ({ systemPrompt, tools, agentName, agentBody }) => {

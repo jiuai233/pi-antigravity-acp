@@ -13,6 +13,20 @@ pi install git:github.com/jiuai233/pi-antigravity-acp
 - Node.js 24+
 - 已安装并完成认证的本地 `agy` CLI
 
+## 可选：AGY 默认代理安全模式
+
+自定义代理在部分环境中观察到更高的额度扣减（曾达到默认代理的 4 倍）。可改用 AGY 自带代理，由 ACP 在会话启动时追加 Pi 规则与完整 MCP 工具目录：
+
+```bash
+AGY_ACP_AGENT_MODE=default pi
+```
+
+该模式要求 Linux、可用的 Bubblewrap（`bwrap`）及非特权用户命名空间、已通过本地 AGY CLI 完成 OAuth 登录，并使用支持 `--settings` 和 ACP `systemPrompt.append` 的 AGY。`/agy-acp doctor` 显示当前 `agentMode`。不设置变量或指定 `AGY_ACP_AGENT_MODE=custom` 时使用原有自定义代理。切换后重新启动 Pi；下一次请求按有效 Pi 历史重建原生会话，首轮缓存会冷启动。
+
+- **工具仍由 Pi 执行。** 私有 MCP 只发布当前 Pi 启用的工具（排除递归包装器），保留原始参数与 Schema。工具变更即时刷新桥接权限，执行仍经过 Pi 的工具钩子和确认。
+- **两层原生硬限制。** `--settings` 的 `permissions.deny` 独立禁用命令、文件写入/编辑和 URL 操作。`PreToolUse` 拒绝其他原生工具，只允许本桥已发布的 MCP 别名，以及 `read_file`/`view_file` 读取本会话的桥接归档和当前原生对话的 offload 图片。ACP 权限回调同样检查读取范围并只允许单次授权。用户图片仍通过 ACP 原生图片块传输。
+- **隔离范围。** AGY 在独立工作目录和私有 home 运行，凭据文件只读挂载；共享网络用于 AGY 和本地 MCP。使用系统 CA 与无凭据 HTTP(S) 代理。启动或权限配置失败时直接报错；摘要使用独立、无工具的会话，闭卷 profile 继续走原有代理。
+
 ## 内置命令
 
 - `/agy-usage`：查看当前账号的 Antigravity 5 小时与周额度（优先复用活跃 ACP 连接，无活跃会话时按需冷查询；60 秒内打开复用缓存，弹窗内点 `Refresh` 强制实时刷新）。

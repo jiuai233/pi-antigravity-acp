@@ -176,6 +176,7 @@ export type AcpProcessOptions = AcpConnectionOptions & {
   /** Parent-allocated private AGY directory. Never deleted by this facade. */
   geminiDir: string;
   agent?: string;
+  defaultAgentSettings?: string;
   processPerSession?: boolean;
   onStderr?: (chunk: string) => void;
   /** Actual directory of this child's logs, learned by the parent/native adapter. */
@@ -189,16 +190,18 @@ export type AcpProcessOptions = AcpConnectionOptions & {
 
 /** Pure argv construction; safe to call while listing models. */
 export function buildAcpArgv(options: Pick<
-  AcpProcessOptions, "geminiDir" | "agent" | "processPerSession"
+  AcpProcessOptions, "geminiDir" | "agent" | "defaultAgentSettings" | "processPerSession"
 >): string[] {
   const argv = [
-    // false also disables discovery of the explicitly selected private agent.
-    // That agent's excludeDefaultComponents/inheritCustomizations isolate its prompt.
-    "acp", "--disable-telemetry", `--include-default-customizations=${Boolean(options.agent)}`,
+    // AGY handles session settings at its top level, before dispatching `acp`.
+    ...(options.defaultAgentSettings ? [`--settings=${options.defaultAgentSettings}`] : []),
+    // Both explicit agents and the default-agent PreToolUse hook require discovery.
+    "acp", "--disable-telemetry", `--include-default-customizations=${Boolean(options.agent || options.defaultAgentSettings)}`,
     `--gemini-dir=${options.geminiDir}`,
   ];
   if (options.agent) argv.push(`--agent=${options.agent}`);
-  if (options.processPerSession) argv.push("--process-per-session");
+  // AGY's per-session worker launch does not forward the top-level settings override.
+  if (options.processPerSession && !options.defaultAgentSettings) argv.push("--process-per-session");
   return argv;
 }
 

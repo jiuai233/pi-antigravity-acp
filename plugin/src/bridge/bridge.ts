@@ -26,7 +26,7 @@ import { bridgeToolName, bridgeToolNames } from "./names.ts";
 // Frozen from AGY bridge 1.2.15; provenance is in frozen-sources.json.
 import { fitBridgeToolOutput, MAX_BRIDGE_OUTPUT_BYTES } from "./output.ts";
 
-const WRAPPER_TOOL_NAME = "antigravity";
+export const WRAPPER_TOOL_NAME = "antigravity";
 
 export const BRIDGE_SERVER_NAME = "acp-tools";
 export const BRIDGE_TOOL_PREFIX = "pi__";
@@ -405,7 +405,7 @@ export class AgyPiBridge {
           result: {
             protocolVersion: rpc.params?.protocolVersion ?? "2024-11-05",
             capabilities: { tools: {} },
-            serverInfo: { name: BRIDGE_SERVER_NAME, version: "1.0.0" },
+            serverInfo: { name: this.serverName, version: "1.0.0" },
           },
         };
       }
