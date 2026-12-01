@@ -1,266 +1,315 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   AGY_ACP_QUOTA_BRIDGE_SYMBOL,
+  buildUsageArgv,
   clearAgyQuotaCache,
   ensureAgyQuotaBridge,
+  parseAgyQuotaOutput,
   parseAgyQuotaSummary,
   queryAntigravityQuota,
-  registerLiveAcpRuntime,
-  touchLiveAcpRuntime,
-  unregisterLiveAcpRuntime,
+  runAgyUsageCli,
 } from "../src/quota.ts";
 
-test("parseAgyQuotaSummary orders Gemini then Claude/GPT and normalizes 5h/weekly windows", () => {
-  const summary = parseAgyQuotaSummary(
-    {
+const SAMPLE_JSON_OUTPUT = JSON.stringify({
+  conversation_id: "",
+  status: "SUCCESS",
+  response: [
+    "Gemini Models\tWeekly Limit Remaining\t4%\t2026-12-03T09:31:25Z",
+    "Gemini Models\tFive Hour Limit Remaining\t96%\t2026-12-01T05:20:14Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t67%\t2026-12-03T12:29:21Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+  ].join("\n"),
+  duration_seconds: 0,
+  num_turns: 0,
+  command: {
+    name: "usage",
+    data: {
       groups: [
         {
-          displayName: "Claude & GPT Models",
+          name: "Claude and GPT models",
           buckets: [
             {
-              bucketId: "claude_weekly",
-              displayName: "Weekly Limit",
-              remaining: { case: "remainingFraction", value: 0.4 },
-              resetTime: "2026-11-20T00:00:00Z",
+              id: "3p-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.6733412146568298,
+              reset_time: "2026-12-03T12:29:21Z",
             },
             {
-              bucketId: "claude_session",
-              displayName: "5-Hour Limit",
-              remainingFraction: 0.75,
-              resetTime: 1794700000,
-            },
-            {
-              bucketId: "disabled_bucket",
-              disabled: true,
-              remainingFraction: 0.1,
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
             },
           ],
         },
         {
-          displayName: "Gemini Models",
+          name: "Gemini Models",
           buckets: [
             {
-              bucketId: "gemini-5h",
-              remaining: { remainingFraction: "0.9" },
-              resetTime: "1794680000",
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.039989493787288666,
+              reset_time: "2026-12-03T09:31:25Z",
             },
             {
-              bucketId: "gemini-7d",
-              remainingFraction: 0,
-              resetTime: 1795000000000,
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 0.9639903903007507,
+              reset_time: "2026-12-01T05:20:14Z",
             },
           ],
         },
       ],
     },
-    1794646000000,
-    "live-acp",
-  );
+  },
+});
 
-  assert.equal(summary.source, "live-acp");
-  assert.equal(summary.capturedAt, 1794646000000);
+test("parseAgyQuotaOutput parses official JSON, orders Gemini then Claude/GPT and 5h before weekly, and ignores epoch 0 resets", () => {
+  const summary = parseAgyQuotaOutput(SAMPLE_JSON_OUTPUT, 1_700_000_000_000);
+  assert.equal(summary.source, "cli-usage");
+  assert.equal(summary.capturedAt, 1_700_000_000_000);
+  assert.equal(summary.buckets.length, 4);
+
   assert.deepEqual(
-    summary.buckets.map((bucket) => ({
-      id: bucket.id,
-      groupLabel: bucket.groupLabel,
-      label: bucket.label,
-      usedPercent: bucket.usedPercent,
-      remainingPercent: bucket.remainingPercent,
-      windowMinutes: bucket.windowMinutes,
-      resetsAt: bucket.resetsAt,
-    })),
+    summary.buckets.map(b => [b.groupLabel, b.windowMinutes, b.remainingPercent, b.usedPercent, b.resetsAt]),
     [
-      {
-        id: "gemini-gemini-5h",
-        groupLabel: "Gemini",
-        label: "5 小时额度",
-        usedPercent: 10,
-        remainingPercent: 90,
-        windowMinutes: 300,
-        resetsAt: 1794680000000,
-      },
-      {
-        id: "gemini-gemini-7d",
-        groupLabel: "Gemini",
-        label: "周额度",
-        usedPercent: 100,
-        remainingPercent: 0,
-        windowMinutes: 10080,
-        resetsAt: 1795000000000,
-      },
-      {
-        id: "claude-gpt-claude-session",
-        groupLabel: "Claude/GPT",
-        label: "5 小时额度",
-        usedPercent: 25,
-        remainingPercent: 75,
-        windowMinutes: 300,
-        resetsAt: 1794700000000,
-      },
-      {
-        id: "claude-gpt-claude-weekly",
-        groupLabel: "Claude/GPT",
-        label: "周额度",
-        usedPercent: 60,
-        remainingPercent: 40,
-        windowMinutes: 10080,
-        resetsAt: Date.parse("2026-11-20T00:00:00Z"),
-      },
+      ["Gemini", 300, 96.4, 3.6, Date.parse("2026-12-01T05:20:14Z")],
+      ["Gemini", 10080, 4, 96, Date.parse("2026-12-03T09:31:25Z")],
+      ["Claude/GPT", 300, 100, 0, null],
+      ["Claude/GPT", 10080, 67.33, 32.67, Date.parse("2026-12-03T12:29:21Z")],
     ],
   );
 });
 
-test("queryAntigravityQuota reuses most recently touched live runtime with zero process spawns", async (t) => {
-  let olderCalls = 0;
-  let newerCalls = 0;
-  let spawned = 0;
+test("parseAgyQuotaOutput falls back cleanly to plain TSV output and rejects non-SUCCESS JSON status", () => {
+  const tsv = [
+    "Gemini Models\tWeekly Limit Remaining\t5%\t2026-12-03T09:31:25Z",
+    "Gemini Models\tFive Hour Limit Remaining\t97%\t2026-12-01T05:20:14Z",
+    "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z",
+  ].join("\n");
 
-  const olderRuntime = {
-    hasLiveNativeControl: () => true,
-    readQuotaSummary: async () => {
-      olderCalls += 1;
-      return { groups: [{ displayName: "Gemini", buckets: [{ bucketId: "session", remainingFraction: 0.2 }] }] };
-    },
-  };
-  const newerRuntime = {
-    hasLiveNativeControl: () => true,
-    readQuotaSummary: async () => {
-      newerCalls += 1;
-      return { groups: [{ displayName: "Gemini", buckets: [{ bucketId: "session", remainingFraction: 0.8 }] }] };
-    },
-  };
-
-  registerLiveAcpRuntime(olderRuntime);
-  registerLiveAcpRuntime(newerRuntime);
-  touchLiveAcpRuntime(olderRuntime);
-  t.after(() => {
-    unregisterLiveAcpRuntime(olderRuntime);
-    unregisterLiveAcpRuntime(newerRuntime);
-  });
-
-  const bridge = ensureAgyQuotaBridge();
-  assert.equal(globalThis[AGY_ACP_QUOTA_BRIDGE_SYMBOL], bridge);
-  assert.equal(bridge.hasLiveRuntime(), true);
-
-  const result = await queryAntigravityQuota({
-    allowColdSeed: true,
-    createProcess: async () => {
-      spawned += 1;
-      throw new Error("should not spawn cold seed when live runtime exists");
-    },
-  });
-
-  assert.equal(result.source, "live-acp");
-  assert.equal(result.buckets[0].usedPercent, 80);
-  assert.equal(olderCalls, 1);
-  assert.equal(newerCalls, 0);
-  assert.equal(spawned, 0);
-});
-
-test("queryAntigravityQuota respects allowColdSeed=false and cleans up seed .pb/.db on cold seed", async (t) => {
-  const stateRoot = await mkdtemp(path.join(os.tmpdir(), "pi-acp-quota-seed-"));
-  t.after(() => rm(stateRoot, { recursive: true, force: true }));
-
-  await assert.rejects(
-    () => queryAntigravityQuota({ allowColdSeed: false, stateRoot }),
-    /No active Antigravity ACP runtime/,
+  const summary = parseAgyQuotaOutput(tsv, 1_700_000_000_123);
+  assert.deepEqual(
+    summary.buckets.map(b => [b.groupLabel, b.windowMinutes, b.remainingPercent, b.resetsAt]),
+    [
+      ["Gemini", 300, 97, Date.parse("2026-12-01T05:20:14Z")],
+      ["Gemini", 10080, 5, Date.parse("2026-12-03T09:31:25Z")],
+      ["Claude/GPT", 300, 100, null],
+    ],
   );
 
-  t.mock.method(globalThis, "fetch", async (url) => {
-    assert.match(String(url), /RetrieveUserQuotaSummary$/);
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({
-        groups: [
-          {
-            displayName: "Gemini",
-            buckets: [{ bucketId: "session", remainingFraction: 0.65, resetTime: 1794680000 }],
-          },
-        ],
-      }),
-    };
-  });
-
-  let createCount = 0;
-  let closedSessions = [];
-  const seedSessionId = "seed-conv-1234";
-
-  const createProcess = async (opts) => {
-    createCount += 1;
-    const convDir = path.join(opts.geminiDir, "antigravity-cli", "conversations");
-    await mkdir(convDir, { recursive: true });
-    return {
-      initialize: async () => {},
-      newSession: async () => {
-        await writeFile(path.join(convDir, `${seedSessionId}.pb`), "seed-pb");
-        await writeFile(path.join(convDir, `${seedSessionId}.db`), "seed-db");
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        return { sessionId: seedSessionId };
-      },
-      getNativeHttpPort: async () => 43210,
-      closeSession: async (id) => {
-        closedSessions.push(id);
-      },
-      close: async () => {},
-    };
-  };
-
-  const [r1, r2] = await Promise.all([
-    queryAntigravityQuota({ allowColdSeed: true, stateRoot, binary: "fake-agy", env: {}, createProcess }),
-    queryAntigravityQuota({ allowColdSeed: true, stateRoot, binary: "fake-agy", env: {}, createProcess }),
-  ]);
-
-  assert.equal(createCount, 1, "concurrent cold seed requests must coalesce into single flight");
-  assert.equal(r1.source, "seed-acp");
-  assert.equal(r2.source, "seed-acp");
-  assert.equal(r1.buckets[0].usedPercent, 35);
-  assert.deepEqual(closedSessions, [seedSessionId]);
-
-  const convDir = path.join(stateRoot, "_quota-seed", "gemini", "antigravity-cli", "conversations");
-  await assert.rejects(() => access(path.join(convDir, `${seedSessionId}.pb`)));
-  await assert.rejects(() => access(path.join(convDir, `${seedSessionId}.db`)));
+  assert.throws(
+    () => parseAgyQuotaSummary({ status: "ERROR", error: "not logged in" }),
+    /not logged in/,
+  );
+  assert.throws(() => parseAgyQuotaOutput("   "), /empty output/);
 });
 
-test("queryAntigravityQuota reuses short-lived cache only when maxCacheAgeMs > 0 and bypasses on forceRefresh", async (t) => {
+test("queryAntigravityQuota caches within TTL, forces refresh on demand, and deduplicates concurrent callers", async () => {
   clearAgyQuotaCache();
-  let calls = 0;
-  const runtime = {
-    hasLiveNativeControl: () => true,
-    readQuotaSummary: async () => {
-      calls += 1;
-      return {
-        groups: [
-          {
-            displayName: "Gemini",
-            buckets: [{ bucketId: "session", remainingFraction: calls === 1 ? 0.9 : 0.7 }],
-          },
-        ],
-      };
-    },
+  let invocations = 0;
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+
+  const runner = async (req) => {
+    invocations++;
+    assert.deepEqual(req.argv, buildUsageArgv(req.timeoutMs));
+    if (invocations === 1) await firstGate;
+    return { stdout: SAMPLE_JSON_OUTPUT, stderr: "", exitCode: 0 };
   };
-  registerLiveAcpRuntime(runtime);
-  t.after(() => {
-    unregisterLiveAcpRuntime(runtime);
-    clearAgyQuotaCache();
+
+  const p1 = queryAntigravityQuota({ binary: "/fake/agy", cwd: "/tmp", env: {}, runUsageCommand: runner });
+  const p2 = queryAntigravityQuota({ binary: "/fake/agy", cwd: "/tmp", env: {}, runUsageCommand: runner });
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(invocations, 1);
+  assert.equal(r1.cached, undefined);
+  assert.equal(r2.cached, undefined);
+  assert.equal(r1.buckets.length, 4);
+
+  const cached = await queryAntigravityQuota({
+    binary: "/fake/agy",
+    cwd: "/tmp",
+    env: {},
+    maxCacheAgeMs: 60_000,
+    runUsageCommand: runner,
   });
-
-  const first = await queryAntigravityQuota({ maxCacheAgeMs: 60_000 });
-  assert.equal(calls, 1);
-  assert.equal(first.cached, undefined);
-  assert.equal(first.buckets[0].remainingPercent, 90);
-
-  const cached = await queryAntigravityQuota({ maxCacheAgeMs: 60_000 });
-  assert.equal(calls, 1);
+  assert.equal(invocations, 1);
   assert.equal(cached.cached, true);
-  assert.equal(cached.buckets[0].remainingPercent, 90);
 
-  const forced = await queryAntigravityQuota({ maxCacheAgeMs: 60_000, forceRefresh: true });
-  assert.equal(calls, 2);
+  const forced = await queryAntigravityQuota({
+    binary: "/fake/agy",
+    cwd: "/tmp",
+    env: {},
+    maxCacheAgeMs: 60_000,
+    forceRefresh: true,
+    runUsageCommand: runner,
+  });
+  assert.equal(invocations, 2);
   assert.equal(forced.cached, undefined);
-  assert.equal(forced.buckets[0].remainingPercent, 70);
+});
+
+test("queryAntigravityQuota aborts underlying runner only when all waiting callers abort", async () => {
+  clearAgyQuotaCache();
+  let underlyingAborted = false;
+  let releaseRun;
+  const runGate = new Promise(resolve => { releaseRun = resolve; });
+
+  const runner = async (req) => {
+    req.signal.addEventListener("abort", () => { underlyingAborted = true; }, { once: true });
+    await runGate;
+    if (req.signal.aborted) {
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+    return { stdout: SAMPLE_JSON_OUTPUT, stderr: "", exitCode: 0 };
+  };
+
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1 = queryAntigravityQuota({ binary: "/fake/agy", cwd: "/tmp", env: {}, signal: c1.signal, runUsageCommand: runner });
+  const p2 = queryAntigravityQuota({ binary: "/fake/agy", cwd: "/tmp", env: {}, signal: c2.signal, runUsageCommand: runner });
+
+  c1.abort();
+  await assert.rejects(p1, { name: "AbortError" });
+  assert.equal(underlyingAborted, false);
+
+  releaseRun();
+  const summary = await p2;
+  assert.equal(summary.buckets.length, 4);
+
+  // Now verify single waiter abort aborts the underlying runner immediately.
+  clearAgyQuotaCache();
+  let singleAborted = false;
+  const c3 = new AbortController();
+  const p3 = queryAntigravityQuota({
+    binary: "/fake/agy",
+    cwd: "/tmp",
+    env: {},
+    signal: c3.signal,
+    runUsageCommand: (req) => new Promise((_resolve, reject) => {
+      req.signal.addEventListener("abort", () => {
+        singleAborted = true;
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      }, { once: true });
+    }),
+  });
+  c3.abort();
+  await assert.rejects(p3, { name: "AbortError" });
+  assert.equal(singleAborted, true);
+});
+
+test("runAgyUsageCli spawns official argv, surfaces non-zero errors, and enforces abort/timeout", async t => {
+  if (process.platform === "win32") return;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pi-acp-quota-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fakeAgy = path.join(dir, "fake-agy");
+  await writeFile(fakeAgy, `#!/usr/bin/env node
+const mode = process.env.FAKE_AGY_MODE || "ok";
+if (mode === "echo-args") {
+  process.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));
+  process.exit(0);
+}
+if (mode === "sleep") {
+  setTimeout(() => process.exit(0), 10_000);
+} else if (mode === "fail-json") {
+  process.stdout.write(JSON.stringify({ status: "ERROR", error: "auth expired" }));
+  process.exit(1);
+} else if (mode === "fail-stderr") {
+  process.stderr.write("network unreachable\\n");
+  process.exit(2);
+} else {
+  process.stdout.write(${JSON.stringify(SAMPLE_JSON_OUTPUT)});
+  process.exit(0);
+}
+`, "utf8");
+  await chmod(fakeAgy, 0o755);
+
+  const ok = await runAgyUsageCli({
+    executable: fakeAgy,
+    argv: buildUsageArgv(15_000),
+    cwd: dir,
+    env: { ...process.env, FAKE_AGY_MODE: "ok" },
+    timeoutMs: 15_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(ok.exitCode, 0);
+  assert.equal(parseAgyQuotaOutput(ok.stdout).buckets.length, 4);
+
+  const argsCheck = await runAgyUsageCli({
+    executable: fakeAgy,
+    argv: buildUsageArgv(15_000),
+    cwd: dir,
+    env: { ...process.env, FAKE_AGY_MODE: "echo-args" },
+    timeoutMs: 15_000,
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(JSON.parse(argsCheck.stdout).argv, ["-p", "/usage", "--output-format", "json", "--print-timeout", "15s"]);
+
+  await assert.rejects(
+    runAgyUsageCli({
+      executable: fakeAgy,
+      argv: buildUsageArgv(5_000),
+      cwd: dir,
+      env: { ...process.env, FAKE_AGY_MODE: "fail-json" },
+      timeoutMs: 5_000,
+      signal: new AbortController().signal,
+    }),
+    /auth expired/,
+  );
+
+  await assert.rejects(
+    runAgyUsageCli({
+      executable: fakeAgy,
+      argv: buildUsageArgv(5_000),
+      cwd: dir,
+      env: { ...process.env, FAKE_AGY_MODE: "fail-stderr" },
+      timeoutMs: 5_000,
+      signal: new AbortController().signal,
+    }),
+    /network unreachable/,
+  );
+
+  const abortCtrl = new AbortController();
+  const sleepPromise = runAgyUsageCli({
+    executable: fakeAgy,
+    argv: buildUsageArgv(10_000),
+    cwd: dir,
+    env: { ...process.env, FAKE_AGY_MODE: "sleep" },
+    timeoutMs: 10_000,
+    signal: abortCtrl.signal,
+  });
+  setTimeout(() => abortCtrl.abort(), 50);
+  await assert.rejects(sleepPromise, { name: "AbortError" });
+
+  await assert.rejects(
+    runAgyUsageCli({
+      executable: fakeAgy,
+      argv: buildUsageArgv(100),
+      cwd: dir,
+      env: { ...process.env, FAKE_AGY_MODE: "sleep" },
+      timeoutMs: 120,
+      signal: new AbortController().signal,
+    }),
+    /timed out/,
+  );
+});
+
+test("ensureAgyQuotaBridge exposes global bridge on AGY_ACP_QUOTA_BRIDGE_SYMBOL", () => {
+  const bridge = ensureAgyQuotaBridge();
+  assert.equal(globalThis[AGY_ACP_QUOTA_BRIDGE_SYMBOL], bridge);
+  assert.equal(typeof bridge.queryQuota, "function");
+  assert.equal(typeof bridge.configureDefaults, "function");
 });

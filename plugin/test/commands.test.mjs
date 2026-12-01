@@ -53,7 +53,7 @@ async function fixture(t, provider = 'other') {
     }
   });
   await handlers.get('session_start')({}, ctx);
-  return {ctx, handlers, entries, notifications, statuses, registered, lifecycle,
+  return {ctx, handlers, commands, entries, notifications, statuses, registered, lifecycle,
     command: args => commands.get('agy-acp').handler(args, ctx),
     complete: prefix => commands.get('agy-acp').getArgumentCompletions(prefix),
     usageCommand: (args = '') => commands.get('agy-usage').handler(args, ctx),
@@ -114,6 +114,7 @@ test('doctor only reports local binary/runtime/catalog facts without starting ge
 
 test('cache subcommand, status bar, and /agy-usage argument validation behave cleanly', async t => {
   const f = await fixture(t, PROVIDER);
+  assert.equal(f.commands.has('agy-usage'), true);
   assert.ok(f.statuses.some(s => s.key === 'agy-cache' && /AGY/.test(String(s.text))));
   await f.command('cache');
   assert.match(f.notifications.at(-1).text, /prefix audit: v1/);

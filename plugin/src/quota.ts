@@ -1,15 +1,11 @@
-import { mkdir } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { AcpProcess } from "./acp.ts";
-import { NativeControl, readNativeHttpPort } from "./native.ts";
+import { spawn } from "node:child_process";
 import { readAgyNetworkMonitor } from "./network-monitor.ts";
 import { resolveBinary } from "./platform.ts";
-import { installAgyDeathHooks, trackAgyChild, untrackAgyChild } from "./processes.ts";
-import { removeNativeBootstrap } from "./store.ts";
+import { installAgyDeathHooks, killAgyTree, trackAgyChild, untrackAgyChild } from "./processes.ts";
 
 export const AGY_ACP_QUOTA_BRIDGE_SYMBOL = Symbol.for("pi-stack.antigravity-acp.quota.v1");
-const AGY_LIVE_RUNTIMES_SYMBOL = Symbol.for("pi-stack.antigravity-acp.live-runtimes.v1");
+export const DEFAULT_QUOTA_TIMEOUT_MS = 30_000;
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 export interface AgyQuotaBucket {
   id: string;
@@ -23,73 +19,79 @@ export interface AgyQuotaBucket {
 
 export interface AgyQuotaSummary {
   capturedAt: number;
-  source: "live-acp" | "seed-acp";
+  source: "cli-usage";
   cached?: boolean;
   buckets: AgyQuotaBucket[];
 }
 
-export interface LiveQuotaRuntime {
-  hasLiveNativeControl(): boolean;
-  readQuotaSummary(signal?: AbortSignal): Promise<unknown>;
+export interface UsageCommandRequest {
+  executable: string;
+  argv: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  signal: AbortSignal;
 }
 
+export interface UsageCommandResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+}
+
+export type UsageCommandRunner = (request: UsageCommandRequest) => Promise<UsageCommandResult>;
+
 export interface QueryAntigravityQuotaOptions {
-  allowColdSeed?: boolean;
   forceRefresh?: boolean;
   maxCacheAgeMs?: number;
+  timeoutMs?: number;
   signal?: AbortSignal;
-  stateRoot?: string;
   cwd?: string;
   binary?: string;
   env?: NodeJS.ProcessEnv;
-  createProcess?: typeof AcpProcess.start;
+  runUsageCommand?: UsageCommandRunner;
 }
 
 export interface AgyQuotaBridge {
   queryQuota(options?: QueryAntigravityQuotaOptions): Promise<AgyQuotaSummary>;
-  hasLiveRuntime(): boolean;
-  configureDefaults(defaults: { stateRoot?: () => string; cwd?: () => string; binary?: () => string }): void;
+  configureDefaults(defaults: { cwd?: () => string; binary?: () => string }): void;
 }
 
-interface RuntimeRegistry {
-  runtimes: Map<LiveQuotaRuntime, number>;
-  sequence: number;
+interface QuotaFlight {
+  promise: Promise<AgyQuotaSummary>;
+  controller: AbortController;
+  waiters: number;
+}
+
+interface QuotaState {
   defaults: {
-    stateRoot?: () => string;
     cwd?: () => string;
     binary?: () => string;
   };
-  liveFlight?: Promise<AgyQuotaSummary>;
-  seedFlight?: Promise<AgyQuotaSummary>;
+  inFlight?: QuotaFlight;
   cachedSummary?: AgyQuotaSummary;
 }
 
-export function clearAgyQuotaCache(): void {
-  getRegistry().cachedSummary = undefined;
-}
+const AGY_QUOTA_STATE_SYMBOL = Symbol.for("pi-stack.antigravity-acp.quota-state.v2");
 
-function getRegistry(): RuntimeRegistry {
+function getState(): QuotaState {
   const host = globalThis as Record<symbol, unknown>;
-  let existing = host[AGY_LIVE_RUNTIMES_SYMBOL] as RuntimeRegistry | undefined;
+  let existing = host[AGY_QUOTA_STATE_SYMBOL] as QuotaState | undefined;
   if (!existing) {
-    existing = { runtimes: new Map(), sequence: 0, defaults: {} };
-    host[AGY_LIVE_RUNTIMES_SYMBOL] = existing;
+    existing = { defaults: {} };
+    host[AGY_QUOTA_STATE_SYMBOL] = existing;
   }
   return existing;
 }
 
-export function registerLiveAcpRuntime(runtime: LiveQuotaRuntime): void {
-  const registry = getRegistry();
-  registry.runtimes.set(runtime, ++registry.sequence);
+export function clearAgyQuotaCache(): void {
+  getState().cachedSummary = undefined;
 }
 
-export function touchLiveAcpRuntime(runtime: LiveQuotaRuntime): void {
-  const registry = getRegistry();
-  if (registry.runtimes.has(runtime)) registry.runtimes.set(runtime, ++registry.sequence);
-}
-
-export function unregisterLiveAcpRuntime(runtime: LiveQuotaRuntime): void {
-  getRegistry().runtimes.delete(runtime);
+function createAbortError(): Error {
+  const error = new Error("Antigravity quota query was aborted.");
+  error.name = "AbortError";
+  return error;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -114,15 +116,13 @@ function toFiniteNumber(value: unknown): number | undefined {
 }
 
 function resolveRemainingFraction(bucket: Record<string, unknown>): number | undefined {
-  const direct = toFiniteNumber(bucket.remainingFraction ?? bucket.remaining_fraction);
+  const direct = toFiniteNumber(bucket.remaining_fraction ?? bucket.remainingFraction);
   if (direct !== undefined) return direct;
   const nested = asRecord(bucket.remaining);
   if (!nested) return undefined;
-  const nestedDirect = toFiniteNumber(nested.remainingFraction ?? nested.remaining_fraction);
+  const nestedDirect = toFiniteNumber(nested.remaining_fraction ?? nested.remainingFraction);
   if (nestedDirect !== undefined) return nestedDirect;
-  if (nested.case === "remainingFraction") {
-    return toFiniteNumber(nested.value);
-  }
+  if (nested.case === "remainingFraction") return toFiniteNumber(nested.value);
   return undefined;
 }
 
@@ -138,11 +138,12 @@ function parseResetTimestamp(raw: unknown): number | null {
     return num >= 100_000_000_000 ? Math.trunc(num) : Math.trunc(num * 1_000);
   }
   const parsed = Date.parse(text);
-  return Number.isFinite(parsed) ? parsed : null;
+  // agy returns Unix epoch (1970-01-01T00:00:00Z) when a full bucket has no active reset window.
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-function groupRankAndLabel(group: Record<string, unknown>): { rank: number; label: string; scope: string } {
-  const title = nonEmptyString(group.displayName ?? group.display_name ?? group.name) ?? "Quota";
+function groupRankAndLabel(titleRaw: string | undefined): { rank: number; label: string; scope: string } {
+  const title = nonEmptyString(titleRaw) ?? "Quota";
   const lower = title.toLowerCase();
   const rank = lower.includes("gemini") ? 0 : lower.includes("claude") || lower.includes("gpt") ? 1 : 2;
   const label = rank === 0 ? "Gemini" : rank === 1 ? "Claude/GPT" : title;
@@ -150,15 +151,24 @@ function groupRankAndLabel(group: Record<string, unknown>): { rank: number; labe
   return { rank, label, scope };
 }
 
-function classifyBucket(bucket: Record<string, unknown>): { order: number; windowMinutes: number | null; label: string } {
-  const idText = nonEmptyString(bucket.bucketId ?? bucket.bucket_id ?? bucket.id);
-  const nameText = nonEmptyString(bucket.displayName ?? bucket.display_name ?? bucket.name);
+function classifyBucket(fields: { window?: string; id?: string; name?: string }): {
+  order: number;
+  windowMinutes: number | null;
+  label: string;
+} {
   const candidates: string[] = [];
-  for (const raw of [idText, nameText]) {
+  for (const raw of [fields.window, fields.id, fields.name]) {
     if (!raw) continue;
-    const normalized = raw.toLowerCase().replace(/_/g, "-");
+    let normalized = raw.trim().toLowerCase().replace(/_/g, "-");
     candidates.push(normalized);
-    if (normalized.endsWith(" limit")) candidates.push(normalized.slice(0, -6).trim());
+    if (normalized.endsWith(" remaining")) {
+      normalized = normalized.slice(0, -" remaining".length).trim();
+      candidates.push(normalized);
+    }
+    if (normalized.endsWith(" limit")) {
+      normalized = normalized.slice(0, -" limit".length).trim();
+      candidates.push(normalized);
+    }
   }
   const sessionAliases = ["session", "5h", "5-hour", "five hour", "five-hour"];
   if (candidates.some(c => sessionAliases.some(alias => c === alias || c.endsWith(`-${alias}`)))) {
@@ -167,24 +177,49 @@ function classifyBucket(bucket: Record<string, unknown>): { order: number; windo
   if (candidates.some(c => c === "weekly" || c.endsWith("-weekly") || c === "7d" || c.endsWith("-7d"))) {
     return { order: 1, windowMinutes: 10080, label: "周额度" };
   }
-  return { order: 2, windowMinutes: null, label: nameText ?? idText ?? "额度" };
+  return { order: 2, windowMinutes: null, label: fields.name ?? fields.id ?? "额度" };
 }
 
-export function parseAgyQuotaSummary(
-  raw: unknown,
-  capturedAt = Date.now(),
-  source: "live-acp" | "seed-acp" = "live-acp",
-): AgyQuotaSummary {
-  const envelope = asRecord(raw);
-  if (!envelope) throw new Error("Antigravity quota summary response is not an object.");
-  const payload = asRecord(envelope.response) ?? asRecord(envelope.summary) ?? envelope;
-  const groupsRaw = Array.isArray(payload.groups) ? payload.groups : null;
-  if (!groupsRaw) throw new Error("Antigravity quota summary is missing groups.");
+function buildBucket(
+  groupScope: string,
+  groupLabel: string,
+  bucketId: string,
+  classified: { windowMinutes: number | null; label: string },
+  remainingFraction: number,
+  resetsAt: number | null,
+  usedIds: Set<string>,
+): AgyQuotaBucket {
+  const clamped = Math.min(1, Math.max(0, remainingFraction));
+  const remainingPercent = Number((clamped * 100).toFixed(2));
+  const usedPercent = Number(Math.max(0, 100 - remainingPercent).toFixed(2));
+  const slug = bucketId.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "bucket";
+  const baseId = slug.startsWith(`${groupScope}-`) ? slug : `${groupScope}-${slug}`;
+  let id = baseId;
+  let ordinal = 1;
+  while (usedIds.has(id)) {
+    id = `${baseId}-${ordinal++}`;
+  }
+  usedIds.add(id);
+  return {
+    id,
+    label: classified.label,
+    groupLabel,
+    usedPercent,
+    remainingPercent,
+    windowMinutes: classified.windowMinutes,
+    resetsAt,
+  };
+}
 
+function parseQuotaGroups(groupsRaw: unknown[], capturedAt: number): AgyQuotaSummary {
   const indexedGroups = groupsRaw
     .map((entry, index) => ({ group: asRecord(entry), index }))
     .filter((entry): entry is { group: Record<string, unknown>; index: number } => entry.group !== null)
-    .map(({ group, index }) => ({ group, index, ...groupRankAndLabel(group) }))
+    .map(({ group, index }) => ({
+      group,
+      index,
+      ...groupRankAndLabel(nonEmptyString(group.name ?? group.displayName ?? group.display_name)),
+    }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index);
 
   const buckets: AgyQuotaBucket[] = [];
@@ -199,37 +234,25 @@ export function parseAgyQuotaSummary(
     const sortedBuckets = rawBuckets
       .map((item, idx) => ({ bucket: asRecord(item), idx }))
       .filter((item): item is { bucket: Record<string, unknown>; idx: number } => item.bucket !== null)
-      .map(({ bucket, idx }) => ({ bucket, idx, classified: classifyBucket(bucket) }))
+      .map(({ bucket, idx }) => ({
+        bucket,
+        idx,
+        classified: classifyBucket({
+          window: nonEmptyString(bucket.window),
+          id: nonEmptyString(bucket.id ?? bucket.bucketId ?? bucket.bucket_id),
+          name: nonEmptyString(bucket.name ?? bucket.displayName ?? bucket.display_name),
+        }),
+      }))
       .sort((a, b) => a.classified.order - b.classified.order || a.idx - b.idx);
 
     for (const { bucket, classified } of sortedBuckets) {
       if (bucket.disabled === true) continue;
-      const bucketId = nonEmptyString(bucket.bucketId ?? bucket.bucket_id ?? bucket.id);
+      const bucketId = nonEmptyString(bucket.id ?? bucket.bucketId ?? bucket.bucket_id ?? bucket.window ?? bucket.name);
       if (!bucketId) continue;
       const fraction = resolveRemainingFraction(bucket);
       if (fraction === undefined) continue;
-      const clamped = Math.min(1, Math.max(0, fraction));
-      const remainingPercent = Number((clamped * 100).toFixed(2));
-      const usedPercent = Number(Math.max(0, 100 - remainingPercent).toFixed(2));
-      const resetsAt = parseResetTimestamp(bucket.resetTime ?? bucket.reset_time);
-
-      const baseId = `${groupScope}-${bucketId.toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`;
-      let id = baseId;
-      let ordinal = 1;
-      while (usedIds.has(id)) {
-        id = `${baseId}-${ordinal++}`;
-      }
-      usedIds.add(id);
-
-      buckets.push({
-        id,
-        label: classified.label,
-        groupLabel,
-        usedPercent,
-        remainingPercent,
-        windowMinutes: classified.windowMinutes,
-        resetsAt,
-      });
+      const resetsAt = parseResetTimestamp(bucket.reset_time ?? bucket.resetTime);
+      buckets.push(buildBucket(groupScope, groupLabel, bucketId, classified, fraction, resetsAt, usedIds));
     }
   }
 
@@ -237,130 +260,288 @@ export function parseAgyQuotaSummary(
     throw new Error("Antigravity quota summary contained no usable quota buckets.");
   }
 
-  return { capturedAt, source, buckets };
+  return { capturedAt, source: "cli-usage", buckets };
 }
 
-async function queryViaColdSeed(options: QueryAntigravityQuotaOptions): Promise<AgyQuotaSummary> {
-  const registry = getRegistry();
-  const stateRoot = options.stateRoot
-    ?? registry.defaults.stateRoot?.()
-    ?? process.env.AGY_ACP_STATE_DIR
-    ?? path.join(process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent"), "antigravity-acp");
-  const cwd = options.cwd ?? registry.defaults.cwd?.() ?? process.cwd();
-  const executable = options.binary ?? registry.defaults.binary?.() ?? resolveBinary();
-  const env = options.env ?? readAgyNetworkMonitor().env;
-  const geminiDir = path.join(stateRoot, "_quota-seed", "gemini");
-  const logDirectory = path.join(geminiDir, "antigravity-cli", "log");
-  await mkdir(logDirectory, { recursive: true });
+function parseAgyUsageTsv(text: string, capturedAt: number): AgyQuotaSummary {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const grouped = new Map<string, { name: string; buckets: Record<string, unknown>[] }>();
+
+  for (const line of lines) {
+    const cols = line.split("\t").map(part => part.trim());
+    if (cols.length < 3) continue;
+    const [groupName, bucketName, percentRaw, resetRaw] = cols;
+    const percentMatch = percentRaw.match(/^(\d+(?:\.\d+)?)%$/);
+    if (!groupName || !bucketName || !percentMatch) continue;
+    const percent = Number(percentMatch[1]);
+    if (!Number.isFinite(percent)) continue;
+    let group = grouped.get(groupName);
+    if (!group) {
+      group = { name: groupName, buckets: [] };
+      grouped.set(groupName, group);
+    }
+    group.buckets.push({
+      id: bucketName,
+      name: bucketName,
+      remaining_fraction: percent / 100,
+      reset_time: resetRaw ?? null,
+    });
+  }
+
+  if (!grouped.size) {
+    throw new Error("Antigravity /usage output did not contain recognizable quota data.");
+  }
+  return parseQuotaGroups([...grouped.values()], capturedAt);
+}
+
+function extractCliError(envelope: Record<string, unknown>): string | undefined {
+  const direct = nonEmptyString(envelope.error ?? envelope.message);
+  if (direct) return direct;
+  const nestedError = asRecord(envelope.error);
+  if (nestedError) {
+    const nestedMsg = nonEmptyString(nestedError.message ?? nestedError.error);
+    if (nestedMsg) return nestedMsg;
+  }
+  return nonEmptyString(envelope.response);
+}
+
+export function parseAgyQuotaSummary(raw: unknown, capturedAt = Date.now()): AgyQuotaSummary {
+  const envelope = asRecord(raw);
+  if (!envelope) throw new Error("Antigravity quota summary response is not an object.");
+
+  const status = nonEmptyString(envelope.status);
+  if (status && status.toUpperCase() !== "SUCCESS") {
+    const detail = extractCliError(envelope);
+    throw new Error(detail ? `agy /usage failed (${status}): ${detail}` : `agy /usage failed (${status}).`);
+  }
+
+  const command = asRecord(envelope.command);
+  const commandData = asRecord(command?.data);
+  const payload = commandData ?? asRecord(envelope.data) ?? asRecord(envelope.summary) ?? envelope;
+  const groupsRaw = Array.isArray(payload.groups) ? payload.groups : null;
+  if (groupsRaw) return parseQuotaGroups(groupsRaw, capturedAt);
+
+  const responseText = nonEmptyString(envelope.response);
+  if (responseText) return parseAgyUsageTsv(responseText, capturedAt);
+
+  throw new Error("Antigravity quota summary is missing groups.");
+}
+
+export function parseAgyQuotaOutput(stdout: string, capturedAt = Date.now()): AgyQuotaSummary {
+  const trimmed = stdout.trim();
+  if (!trimmed) throw new Error("agy -p /usage returned empty output.");
+
+  let parsedJson: unknown;
+  let isJson = false;
+  try {
+    parsedJson = JSON.parse(trimmed);
+    isJson = true;
+  } catch {
+    // Fall back to TSV text output if the CLI emits plain text.
+  }
+
+  if (isJson) return parseAgyQuotaSummary(parsedJson, capturedAt);
+  return parseAgyUsageTsv(trimmed, capturedAt);
+}
+
+export function buildUsageArgv(timeoutMs = DEFAULT_QUOTA_TIMEOUT_MS): string[] {
+  const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  return ["-p", "/usage", "--output-format", "json", "--print-timeout", `${timeoutSeconds}s`];
+}
+
+export async function runAgyUsageCli(request: UsageCommandRequest): Promise<UsageCommandResult> {
+  if (request.signal.aborted) throw createAbortError();
   installAgyDeathHooks();
 
-  const acp = await (options.createProcess ?? AcpProcess.start)({
-    executable,
-    cwd,
-    env,
-    geminiDir,
-    processPerSession: true,
-    logDirectory,
-    readNativeHttpPort,
-    requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
+  return new Promise<UsageCommandResult>((resolve, reject) => {
+    const child = spawn(request.executable, request.argv, {
+      cwd: request.cwd,
+      env: request.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    trackAgyChild(child);
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      request.signal.removeEventListener("abort", onAbort);
+      untrackAgyChild(child);
+    };
+
+    const finishResolve = (result: UsageCommandResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const finishReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const onAbort = () => {
+      killAgyTree(child);
+      finishReject(createAbortError());
+    };
+
+    const timer = setTimeout(() => {
+      killAgyTree(child);
+      finishReject(new Error(`agy -p /usage timed out after ${request.timeoutMs}ms.`));
+    }, request.timeoutMs);
+    timer.unref?.();
+
+    request.signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stdoutBytes >= MAX_OUTPUT_BYTES) return;
+      const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stdoutBytes);
+      stdoutChunks.push(slice);
+      stdoutBytes += slice.length;
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= MAX_OUTPUT_BYTES) return;
+      const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stderrBytes);
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
+
+    child.once("error", error => {
+      finishReject(error);
+    });
+
+    child.once("close", (code, sig) => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0) {
+        finishResolve({ stdout, stderr, exitCode: code });
+        return;
+      }
+      // Prefer structured JSON error message from stdout if present.
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        const envelope = asRecord(parsed);
+        const detail = envelope ? extractCliError(envelope) : undefined;
+        if (detail) {
+          finishReject(new Error(`agy -p /usage failed: ${detail}`));
+          return;
+        }
+      } catch {
+        // Stdout is not JSON; fall through to stderr / exit status.
+      }
+      const stderrText = stderr.trim();
+      const reason = stderrText || (sig ? `killed by signal ${sig}` : `exited with code ${code ?? "unknown"}`);
+      finishReject(new Error(`agy -p /usage failed: ${reason}`));
+    });
   });
-  trackAgyChild(acp);
-  let seedSessionId: string | undefined;
-  try {
-    await acp.initialize();
-    const seed = await acp.newSession({ cwd, mcpServers: [] });
-    seedSessionId = seed.sessionId;
-    const control = new NativeControl(await acp.getNativeHttpPort());
-    const raw = await control.quotaSummary(options.signal);
-    return parseAgyQuotaSummary(raw, Date.now(), "seed-acp");
-  } finally {
-    try {
-      if (seedSessionId) await acp.closeSession(seedSessionId);
-    } catch {
-      // Best-effort seed session teardown before terminating process.
-    }
-    await acp.close().catch(() => undefined);
-    untrackAgyChild(acp);
-    if (seedSessionId) {
-      const conversations = path.join(geminiDir, "antigravity-cli", "conversations");
-      await Promise.all([".pb", ".db"].map(ext => removeNativeBootstrap(path.join(conversations, seedSessionId + ext))));
-    }
+}
+
+async function executeUsageQuery(
+  options: QueryAntigravityQuotaOptions,
+  signal: AbortSignal,
+): Promise<AgyQuotaSummary> {
+  const state = getState();
+  const executable = options.binary ?? state.defaults.binary?.() ?? resolveBinary();
+  const cwd = options.cwd ?? state.defaults.cwd?.() ?? process.cwd();
+  const env = options.env ?? readAgyNetworkMonitor().env;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_QUOTA_TIMEOUT_MS;
+  const argv = buildUsageArgv(timeoutMs);
+  const runner = options.runUsageCommand ?? runAgyUsageCli;
+  const result = await runner({ executable, argv, cwd, env, timeoutMs, signal });
+  if (result.exitCode !== null && result.exitCode !== 0) {
+    const detail = result.stderr.trim() || `exited with code ${result.exitCode}`;
+    throw new Error(`agy -p /usage failed: ${detail}`);
   }
+  return parseAgyQuotaOutput(result.stdout, Date.now());
 }
 
 export async function queryAntigravityQuota(options: QueryAntigravityQuotaOptions = {}): Promise<AgyQuotaSummary> {
-  const registry = getRegistry();
+  if (options.signal?.aborted) throw createAbortError();
+
+  const state = getState();
   const maxCacheAgeMs = options.maxCacheAgeMs ?? 0;
   if (
     !options.forceRefresh
     && maxCacheAgeMs > 0
-    && registry.cachedSummary
-    && Date.now() - registry.cachedSummary.capturedAt <= maxCacheAgeMs
+    && state.cachedSummary
+    && Date.now() - state.cachedSummary.capturedAt <= maxCacheAgeMs
   ) {
-    return { ...registry.cachedSummary, cached: true };
+    return { ...state.cachedSummary, cached: true };
   }
 
-  const candidates = [...registry.runtimes.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([runtime]) => runtime)
-    .filter(runtime => runtime.hasLiveNativeControl());
+  let flight = state.inFlight;
+  if (!flight) {
+    const controller = new AbortController();
+    const promise = executeUsageQuery(options, controller.signal).then((summary) => {
+      state.cachedSummary = summary;
+      return summary;
+    });
+    flight = { promise, controller, waiters: 0 };
+    state.inFlight = flight;
+    void promise.finally(() => {
+      if (state.inFlight === flight) state.inFlight = undefined;
+    }).catch(() => undefined);
+  }
 
-  let lastLiveError: unknown;
-  if (candidates.length > 0 || registry.liveFlight) {
-    let liveTask = registry.liveFlight;
-    if (!liveTask) {
-      liveTask = (async () => {
-        let err: unknown;
-        for (const runtime of candidates) {
-          try {
-            const raw = await runtime.readQuotaSummary(options.signal);
-            const summary = parseAgyQuotaSummary(raw, Date.now(), "live-acp");
-            registry.cachedSummary = summary;
-            return summary;
-          } catch (error) {
-            err = error;
-          }
-        }
-        throw err instanceof Error ? err : new Error("No active Antigravity ACP runtime succeeded.");
-      })();
-      registry.liveFlight = liveTask;
-      void liveTask.finally(() => {
-        if (registry.liveFlight === liveTask) registry.liveFlight = undefined;
-      }).catch(() => undefined);
-    }
+  const activeFlight = flight;
+  activeFlight.waiters++;
+
+  const callerSignal = options.signal;
+  if (!callerSignal) {
     try {
-      return await liveTask;
-    } catch (error) {
-      lastLiveError = error;
+      return await activeFlight.promise;
+    } finally {
+      activeFlight.waiters--;
     }
   }
 
-  if (options.allowColdSeed === false) {
-    if (registry.seedFlight) return registry.seedFlight;
-    if (lastLiveError instanceof Error) throw lastLiveError;
-    throw new Error("No active Antigravity ACP runtime is available for quota query.");
-  }
+  return new Promise<AgyQuotaSummary>((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      activeFlight.waiters--;
+      if (activeFlight.waiters <= 0) activeFlight.controller.abort();
+      reject(createAbortError());
+    };
+    callerSignal.addEventListener("abort", onAbort, { once: true });
 
-  if (registry.seedFlight) return registry.seedFlight;
-  const seedTask = queryViaColdSeed(options).then((summary) => {
-    registry.cachedSummary = summary;
-    return summary;
+    activeFlight.promise.then(
+      (summary) => {
+        if (done) return;
+        done = true;
+        callerSignal.removeEventListener("abort", onAbort);
+        activeFlight.waiters--;
+        resolve(summary);
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        callerSignal.removeEventListener("abort", onAbort);
+        activeFlight.waiters--;
+        reject(error);
+      },
+    );
   });
-  registry.seedFlight = seedTask;
-  void seedTask.finally(() => {
-    if (registry.seedFlight === seedTask) registry.seedFlight = undefined;
-  }).catch(() => undefined);
-  return seedTask;
 }
 
 export function ensureAgyQuotaBridge(): AgyQuotaBridge {
   const host = globalThis as Record<symbol, unknown>;
   const bridge: AgyQuotaBridge = {
     queryQuota: queryAntigravityQuota,
-    hasLiveRuntime: () => [...getRegistry().runtimes.keys()].some(runtime => runtime.hasLiveNativeControl()),
     configureDefaults: (defaults) => {
-      const registry = getRegistry();
-      registry.defaults = { ...registry.defaults, ...defaults };
+      const state = getState();
+      state.defaults = { ...state.defaults, ...defaults };
     },
   };
   host[AGY_ACP_QUOTA_BRIDGE_SYMBOL] = bridge;

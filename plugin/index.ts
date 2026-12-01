@@ -42,7 +42,6 @@ export default function antigravityAcpExtension(pi: ExtensionAPI): void {
   const stateRoot = () => process.env.AGY_ACP_STATE_DIR ?? path.join(getAgentDir(), "antigravity-acp");
   const catalog = new ModelCatalog(stateRoot());
   ensureAgyQuotaBridge().configureDefaults({
-    stateRoot,
     cwd: () => context?.cwd ?? process.cwd(),
     binary: resolveBinary,
   });

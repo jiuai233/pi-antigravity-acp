@@ -67,7 +67,7 @@ export function formatAgyQuotaReport(summary: AgyQuotaSummary, now: Date = new D
     for (const bucket of buckets) lines.push(formatBucket(bucket, now));
     sections.push(lines.join("\n"));
   }
-  const sourceLabel = `${summary.source === "live-acp" ? "live ACP" : "seed ACP"}${summary.cached ? " (cached)" : ""}`;
+  const sourceLabel = `agy /usage${summary.cached ? " (cached)" : ""}`;
   const captured = new Date(summary.capturedAt);
   const timeLabel = Number.isNaN(captured.getTime())
     ? ""
