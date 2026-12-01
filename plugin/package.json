@@ -1,7 +1,7 @@
 {
   "name": "@local/pi-antigravity-acp",
   "version": "0.1.11",
-  "description": "Antigravity native ACP sessions with MCP tool bridging and structured history sync.",
+  "description": "Antigravity native ACP sessions with MCP tool bridging, quota usage panel, and structured history sync.",
   "type": "module",
   "license": "MIT",
   "files": ["index.ts", "src", "resources", "README.md", "THIRD_PARTY.md", "frozen-sources.json", "unit.json", ".npmrc"],
